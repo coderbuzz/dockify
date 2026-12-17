@@ -36,6 +36,7 @@ type Service struct {
 	statsCache  map[int64]*StatsOverview
 	statsMu     sync.RWMutex
 	appLocks    sync.Map // app ID -> *sync.Mutex held by a running lifecycle operation
+	inFlight    sync.Map // "<job>-<server ID>" while a background collector run is going
 }
 
 // lock serializes lifecycle operations (deploy, undeploy, stop, start, move) of
