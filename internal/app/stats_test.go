@@ -1,8 +1,13 @@
 package app
 
 import (
+	"fmt"
+	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/coderbuzz/dockify/internal/server"
+	"github.com/coderbuzz/dockify/internal/ssh"
 )
 
 func TestRepo_ContainerStatsNetHistory_NoSpikeOnFirstBucket(t *testing.T) {
@@ -101,4 +106,68 @@ func TestStatsCacheAcceptsIdleSample(t *testing.T) {
 	if got.CPUPercent != 0 || got.MemUsageBytes != 0 || got.MemPercent != 0 || got.DiskUsageBytes != 4096 {
 		t.Errorf("cache = %+v, want zeros with disk 4096", got)
 	}
+}
+
+// A collector job never runs twice at once on one server (a slow worker must
+// not pile up SSH connections) and does not connect to an offline server.
+func TestForEachServerOneRunAtATimeAndSkipsOffline(t *testing.T) {
+	repo, srvRepo := setupRepo(t)
+	srvID := createTestServer(t, srvRepo)
+	if err := repo.Create(&App{Name: "web", ServerID: srvID, Status: StatusRunning, Compose: "services: {}"}); err != nil {
+		t.Fatal(err)
+	}
+	s := NewService(repo, srvRepo, nil, nil)
+	var connects atomic.Int32
+	s.SetConnFactory(func(host string, port int, user, keyPath string) (ssh.Connector, error) {
+		connects.Add(1)
+		return ssh.NewMockClient(), nil
+	})
+
+	started := make(chan struct{}, 4)
+	release := make(chan struct{})
+	slow := func(ssh.Connector, int64, []App) {
+		started <- struct{}{}
+		<-release
+	}
+
+	s.forEachServer("job", slow)
+	select {
+	case <-started:
+	case <-time.After(time.Second):
+		t.Fatal("first run did not start")
+	}
+	s.forEachServer("job", slow) // previous run still going: must be skipped
+	s.forEachServer("other", func(ssh.Connector, int64, []App) {})
+	close(release)
+	waitFor(t, func() bool {
+		_, a := s.inFlight.Load(fmt.Sprintf("job-%d", srvID))
+		_, b := s.inFlight.Load(fmt.Sprintf("other-%d", srvID))
+		return !a && !b
+	})
+	if got := connects.Load(); got != 2 {
+		t.Fatalf("connects = %d, want 2 (one per job, none for the overlapping run)", got)
+	}
+
+	if err := srvRepo.UpdateStatus(srvID, server.StatusOffline); err != nil {
+		t.Fatal(err)
+	}
+	s.forEachServer("job", slow)
+	waitFor(t, func() bool {
+		_, running := s.inFlight.Load(fmt.Sprintf("job-%d", srvID))
+		return !running
+	})
+	if got := connects.Load(); got != 2 {
+		t.Fatalf("connects = %d after an offline run, want still 2", got)
+	}
+}
+
+func waitFor(t *testing.T, done func() bool) {
+	t.Helper()
+	for i := 0; i < 200; i++ {
+		if done() {
+			return
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	t.Fatal("condition not reached within 1s")
 }

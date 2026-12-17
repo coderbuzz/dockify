@@ -11,6 +11,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/coderbuzz/dockify/internal/server"
 	"github.com/coderbuzz/dockify/internal/ssh"
 )
 
@@ -66,64 +67,32 @@ func (s *Service) statsLoop(ctx context.Context) {
 }
 
 func (s *Service) collectAllStats() {
-	apps, err := s.repo.List()
-	if err != nil {
-		log.Printf("Stats collector: failed to list apps: %v", err)
-		return
-	}
-
-	serverApps := make(map[int64][]App)
-	for _, a := range apps {
-		if a.Status != StatusRunning || a.ServerID == 0 {
-			continue
-		}
-		serverApps[a.ServerID] = append(serverApps[a.ServerID], a)
-	}
-
-	for serverID, appList := range serverApps {
-		go func(sid int64, list []App) {
-			s.collectServerStats(sid, list)
-		}(serverID, appList)
-	}
+	s.forEachServer("Stats", s.collectAllContainerStats)
 }
 
 // collectAllCaddyTraffic collects Caddy traffic metrics for all servers with
 // running apps. Runs on a separate 30s ticker (not with every 10s stats tick).
 func (s *Service) collectAllCaddyTraffic() {
-	apps, err := s.repo.List()
-	if err != nil {
-		return
-	}
-
-	serverApps := make(map[int64][]App)
-	for _, a := range apps {
-		if a.Status != StatusRunning || a.ServerID == 0 {
-			continue
-		}
-		serverApps[a.ServerID] = append(serverApps[a.ServerID], a)
-	}
-
-	for serverID, appList := range serverApps {
-		go func(sid int64, list []App) {
-			server, err := s.serverRepo.Get(sid)
-			if err != nil || server == nil {
-				return
-			}
-			client, err := s.connFactory(server.Host, server.Port, server.User, server.SSHKey)
-			if err != nil {
-				return
-			}
-			defer client.Close()
-			s.collectCaddyTraffic(client, sid, list)
-		}(serverID, appList)
-	}
+	s.forEachServer("Caddy traffic", s.collectCaddyTraffic)
 }
 
 // collectAppDiskUsage collects disk usage for all running apps via du -sb.
 // Runs on a separate 5-minute ticker (not with every 10s stats tick).
 func (s *Service) collectAppDiskUsage() {
+	s.forEachServer("Disk", func(client ssh.Connector, _ int64, apps []App) {
+		s.collectDiskUsageForApps(client, apps)
+	})
+}
+
+// forEachServer runs fn once per server that has running apps, each in its own
+// goroutine with its own SSH connection. A server is skipped while the previous
+// run of the same job on it is still going, and while the monitor has it marked
+// offline: a slow or dead worker must not pile up SSH connections, which fills
+// sshd's MaxStartups and locks out deploys and admins.
+func (s *Service) forEachServer(job string, fn func(client ssh.Connector, serverID int64, apps []App)) {
 	apps, err := s.repo.List()
 	if err != nil {
+		log.Printf("%s collector: failed to list apps: %v", job, err)
 		return
 	}
 
@@ -136,18 +105,23 @@ func (s *Service) collectAppDiskUsage() {
 	}
 
 	for serverID, appList := range serverApps {
+		key := fmt.Sprintf("%s-%d", job, serverID)
+		if _, running := s.inFlight.LoadOrStore(key, struct{}{}); running {
+			continue
+		}
 		go func(sid int64, list []App) {
-			server, err := s.serverRepo.Get(sid)
-			if err != nil || server == nil {
+			defer s.inFlight.Delete(key)
+			srv, err := s.serverRepo.Get(sid)
+			if err != nil || srv == nil || srv.Status == server.StatusOffline {
 				return
 			}
-			client, err := s.connFactory(server.Host, server.Port, server.User, server.SSHKey)
+			client, err := s.connFactory(srv.Host, srv.Port, srv.User, srv.SSHKey)
 			if err != nil {
-				log.Printf("Disk collector: SSH connect to %q failed: %v", server.Name, err)
+				log.Printf("%s collector: SSH connect to %q failed: %v", job, srv.Name, err)
 				return
 			}
 			defer client.Close()
-			s.collectDiskUsageForApps(client, list)
+			fn(client, sid, list)
 		}(serverID, appList)
 	}
 }
@@ -217,22 +191,6 @@ func parseAppDirID(path string) int64 {
 		return 0
 	}
 	return id
-}
-
-func (s *Service) collectServerStats(serverID int64, apps []App) {
-	server, err := s.serverRepo.Get(serverID)
-	if err != nil || server == nil {
-		return
-	}
-
-	client, err := s.connFactory(server.Host, server.Port, server.User, server.SSHKey)
-	if err != nil {
-		log.Printf("Stats collector: SSH connect to %q failed: %v", server.Name, err)
-		return
-	}
-	defer client.Close()
-
-	s.collectAllContainerStats(client, serverID, apps)
 }
 
 // collectAllContainerStats collects stats for every container on a server in

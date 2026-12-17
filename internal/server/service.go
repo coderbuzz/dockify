@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"log"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/coderbuzz/dockify/internal/ssh"
@@ -330,7 +331,12 @@ func (s *Service) RefreshResources(id int64) error {
 	}
 	defer client.Close()
 
-	cpuCores, _ := ParseCPUCount(client)
+	// A worker that accepts SSH but cannot run a trivial command is not healthy:
+	// report it (the monitor backs off) instead of storing an all-zero sample.
+	cpuCores, err := ParseCPUCount(client)
+	if err != nil {
+		return err
+	}
 	ramMB, _ := ParseRAM(client)
 	diskGB, _ := ParseDisk(client)
 	cpuUsage, _ := parseCPUUsage(client)
@@ -459,14 +465,63 @@ func ParseDiskUsage(c ssh.Connector) (float64, error) {
 
 type Monitor struct {
 	service *Service
+
+	mu      sync.Mutex
+	busy    map[int64]bool      // a refresh of this server is still running
+	fails   map[int64]int       // consecutive failed refreshes
+	retryAt map[int64]time.Time // earliest next attempt after a failure
 }
 
 func NewMonitor(svc *Service) *Monitor {
-	return &Monitor{service: svc}
+	return &Monitor{
+		service: svc,
+		busy:    make(map[int64]bool),
+		fails:   make(map[int64]int),
+		retryAt: make(map[int64]time.Time),
+	}
+}
+
+const (
+	monitorInterval   = 10 * time.Second
+	monitorMaxBackoff = 5 * time.Minute
+)
+
+// begin reports whether a refresh of server id may start now. It may not while
+// the previous one is still running (a slow worker would otherwise collect one
+// more SSH connection every tick) or while a failing server is backing off.
+func (m *Monitor) begin(id int64, now time.Time) bool {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.busy[id] || now.Before(m.retryAt[id]) {
+		return false
+	}
+	m.busy[id] = true
+	return true
+}
+
+// end records the outcome of a refresh. Each consecutive failure doubles the
+// wait before the next attempt (10s, 20s, 40s ... capped at 5 minutes), counted
+// from the end of the failed attempt, so the retry lands on the first tick
+// after that; one success clears it.
+func (m *Monitor) end(id int64, err error, now time.Time) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	delete(m.busy, id)
+	if err == nil {
+		delete(m.fails, id)
+		delete(m.retryAt, id)
+		return
+	}
+	m.fails[id]++
+	wait := monitorMaxBackoff
+	if n := m.fails[id]; n <= 5 {
+		wait = monitorInterval << (n - 1)
+	}
+	m.retryAt[id] = now.Add(wait)
 }
 
 func (m *Monitor) Run(ctx context.Context) {
-	ticker := time.NewTicker(10 * time.Second)
+	ticker := time.NewTicker(monitorInterval)
 	defer ticker.Stop()
 
 	pruneTicker := time.NewTicker(1 * time.Hour)
@@ -491,15 +546,36 @@ func (m *Monitor) refreshAll() {
 		return
 	}
 
+	monitored := make(map[int64]bool, len(servers))
 	for _, server := range servers {
 		if server.Status != StatusOnline && server.Status != StatusOffline {
 			continue
 		}
+		monitored[server.ID] = true
 
+		if !m.begin(server.ID, time.Now()) {
+			continue
+		}
 		go func(id int64, name string) {
-			if err := m.service.RefreshResources(id); err != nil {
+			err := m.service.RefreshResources(id)
+			m.end(id, err, time.Now())
+			if err != nil {
 				log.Printf("Monitor: refresh %q failed: %v", name, err)
 			}
 		}(server.ID, server.Name)
+	}
+	m.forget(monitored)
+}
+
+// forget drops backoff state of servers that are no longer monitored (deleted,
+// or moved to a status the monitor does not visit).
+func (m *Monitor) forget(monitored map[int64]bool) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	for id := range m.fails {
+		if !monitored[id] {
+			delete(m.fails, id)
+			delete(m.retryAt, id)
+		}
 	}
 }

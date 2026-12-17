@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/coderbuzz/dockify/internal/db"
 	"github.com/coderbuzz/dockify/internal/ssh"
@@ -209,5 +210,46 @@ func TestCaddyManaged(t *testing.T) {
 		if got := caddyManaged(c.inspect + "\n"); got != c.want {
 			t.Errorf("%s: got %v, want %v", c.name, got, c.want)
 		}
+	}
+}
+
+// A slow worker gets one refresh at a time, and a failing one is retried less
+// and less often instead of every tick.
+func TestMonitorSkipsBusyAndBacksOff(t *testing.T) {
+	m := NewMonitor(nil)
+	now := time.Unix(1_000_000, 0)
+
+	if !m.begin(1, now) {
+		t.Fatal("first refresh must start")
+	}
+	if m.begin(1, now.Add(time.Hour)) {
+		t.Fatal("second refresh started while the first is still running")
+	}
+	if !m.begin(2, now) {
+		t.Fatal("a busy server must not block another server")
+	}
+
+	failed := fmt.Errorf("connect failed")
+	for i, want := range []time.Duration{10, 20, 40, 80, 160, 300, 300} {
+		m.end(1, failed, now)
+		want *= time.Second
+		if m.begin(1, now.Add(want-time.Second)) {
+			t.Fatalf("failure %d: retried before %s", i+1, want)
+		}
+		if !m.begin(1, now.Add(want)) {
+			t.Fatalf("failure %d: not retried after %s", i+1, want)
+		}
+	}
+
+	m.end(1, nil, now)
+	if !m.begin(1, now) {
+		t.Fatal("a success must clear the backoff")
+	}
+
+	// A server that is no longer monitored (deleted) leaves no backoff behind.
+	m.end(1, failed, now)
+	m.forget(map[int64]bool{2: true})
+	if len(m.fails) != 0 || len(m.retryAt) != 0 {
+		t.Fatalf("backoff state kept for an unmonitored server: %v %v", m.fails, m.retryAt)
 	}
 }
