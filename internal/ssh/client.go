@@ -137,8 +137,9 @@ func Connect(host string, port int, user, keyPath string, store HostKeyStore) (*
 	}
 
 	// ClientConfig.Timeout only covers the dial; without a deadline a worker whose
-	// sshd is frozen would hold the handshake (and its caller) indefinitely.
-	netConn.SetDeadline(time.Now().Add(10 * time.Second))
+	// sshd is frozen would hold the handshake (and its caller) indefinitely. 30s
+	// leaves room for a worker under memory pressure that is slow to authenticate.
+	netConn.SetDeadline(time.Now().Add(30 * time.Second))
 	conn, chans, reqs, err := gossh.NewClientConn(netConn, addr, config)
 	if err != nil {
 		netConn.Close()
