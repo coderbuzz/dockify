@@ -245,4 +245,11 @@ func TestMonitorSkipsBusyAndBacksOff(t *testing.T) {
 	if !m.begin(1, now) {
 		t.Fatal("a success must clear the backoff")
 	}
+
+	// A server that is no longer monitored (deleted) leaves no backoff behind.
+	m.end(1, failed, now)
+	m.forget(map[int64]bool{2: true})
+	if len(m.fails) != 0 || len(m.retryAt) != 0 {
+		t.Fatalf("backoff state kept for an unmonitored server: %v %v", m.fails, m.retryAt)
+	}
 }

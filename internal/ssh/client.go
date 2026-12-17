@@ -136,11 +136,15 @@ func Connect(host string, port int, user, keyPath string, store HostKeyStore) (*
 		return nil, fmt.Errorf("connect %s: %w", addr, err)
 	}
 
+	// ClientConfig.Timeout only covers the dial; without a deadline a worker whose
+	// sshd is frozen would hold the handshake (and its caller) indefinitely.
+	netConn.SetDeadline(time.Now().Add(10 * time.Second))
 	conn, chans, reqs, err := gossh.NewClientConn(netConn, addr, config)
 	if err != nil {
 		netConn.Close()
 		return nil, fmt.Errorf("ssh handshake %s: %w", addr, err)
 	}
+	netConn.SetDeadline(time.Time{})
 
 	sshClient := gossh.NewClient(conn, chans, reqs)
 

@@ -131,7 +131,11 @@ func TestForEachServerOneRunAtATimeAndSkipsOffline(t *testing.T) {
 	}
 
 	s.forEachServer("job", slow)
-	<-started
+	select {
+	case <-started:
+	case <-time.After(time.Second):
+		t.Fatal("first run did not start")
+	}
 	s.forEachServer("job", slow) // previous run still going: must be skipped
 	s.forEachServer("other", func(ssh.Connector, int64, []App) {})
 	close(release)
